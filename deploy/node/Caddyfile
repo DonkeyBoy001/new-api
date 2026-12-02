@@ -1,0 +1,16 @@
+# 从节点：只服务主站域名（控制台 + API），证书用 DNS 验证申请。
+{
+	email {$ACME_EMAIL}
+	acme_dns tencentcloud {
+		secret_id {env.TENCENTCLOUD_SECRET_ID}
+		secret_key {env.TENCENTCLOUD_SECRET_KEY}
+	}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy new-api:3000 {
+		flush_interval -1
+	}
+}

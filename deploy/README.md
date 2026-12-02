@@ -70,6 +70,61 @@ docker compose up -d
 
 **重新应用预设**：默认只写入后台还没有的配置，不会覆盖你在后台改过的内容。想用预设整体覆盖，执行 `./apply-presets.sh --force`。
 
+## 多节点部署（香港主节点 + 美国从节点）
+
+国内用户访问香港节点，海外用户访问美国节点，两边共用一个域名、一个数据库，用户的账号、余额和 Key 在任何节点都能用。
+
+```
+国内用户 ──(DNSPod 境内线路)──> 香港主节点：Caddy + new-api(master) + LobeChat + PostgreSQL + Redis
+海外用户 ──(DNSPod 境外线路)──> 美国从节点：Caddy + new-api(slave) + 本地 Redis
+                                     └──── WireGuard 加密内网 ────> 香港 PostgreSQL
+```
+
+- **主节点**负责数据库迁移和定时任务；**从节点**只处理请求，配置和渠道变更约 3 秒内同步过来。
+- 从节点用本地 Redis 和内存缓存，只有必要的读写才跨地区访问香港数据库。
+- 数据库只在 WireGuard 内网地址上开放，公网访问不到。
+- 证书改用 DNS 验证（多个节点共用一个域名时，HTTP 验证请求可能落到另一个节点上而失败），需要腾讯云 API 密钥。
+- 网页聊天（LobeChat）只部署在主节点，聊天域名只解析到香港。
+
+**限制**：数据库只在香港，香港整机故障时美国节点也无法服务。需要跨地区容灾时，再给美国加一个数据库只读副本。
+
+### 步骤
+
+1. **DNS 托管到腾讯云 DNSPod**（免费版就支持按「境内 / 境外」分线路解析），并在腾讯云「访问管理」里创建只有 DNSPod 权限的 API 密钥。
+2. **香港主节点**：按上面的一键部署装好后，建立内网并切换为多节点模式：
+   ```bash
+   cd /opt/new-api/deploy
+   ./wg-setup.sh init 10.66.0.1          # 记下打印出的公钥
+   # 在 .env 末尾取消注释并填写「多节点部署」那几行：COMPOSE_FILE、NODE_NAME、PRIVATE_IP=10.66.0.1、TENCENTCLOUD_*
+   docker compose up -d --build
+   ```
+3. **美国从节点**：新服务器上执行
+   ```bash
+   git clone --depth 1 https://github.com/DonkeyBoy001/new-api.git /opt/new-api
+   /opt/new-api/deploy/wg-setup.sh init 10.66.0.2                       # 记下公钥
+   /opt/new-api/deploy/wg-setup.sh add-peer <香港公钥> 10.66.0.1 <香港公网IP>
+   ```
+   回到香港：`./wg-setup.sh add-peer <美国公钥> 10.66.0.2`，然后在美国 `ping 10.66.0.1` 能通即可。
+4. **生成并传送从节点配置**（在香港）：
+   ```bash
+   ./make-node-env.sh us-node > /root/us-node.env
+   scp /root/us-node.env root@<美国IP>:/root/
+   ```
+   文件里有数据库密码和会话密钥，只用 scp 传，不要通过聊天工具发送。
+5. **启动从节点**（在美国）：`bash /opt/new-api/deploy/install-node.sh --env-file /root/us-node.env`
+6. **DNSPod 解析**：主站域名添加两条 A 记录：线路「境内」指向香港 IP，线路「境外」指向美国 IP；「默认」线路指向香港。聊天域名只指向香港。
+
+**升级时**先升级主节点（它负责数据库迁移），再升级从节点，并保持两边 `NEW_API_IMAGE` 版本一致。
+
+### 关于中国大陆节点
+
+暂不建议部署大陆节点：
+
+- 大陆服务器必须先完成 ICP 备案，面向公众提供生成式 AI 服务还需要额外的算法和大模型备案；
+- 大陆服务器无法直连 OpenAI、Anthropic、Google 等上游，最多只能当入口，把请求转发到香港，实际速度不一定比 CN2 GIA 直连香港更好，转发海外 AI 流量还可能导致服务器被关停。
+
+如果以后确实需要（例如完成了备案、香港线路晚高峰拥堵严重），大陆节点只做 HTTPS 入口，后端转发到香港主节点，不存放任何数据和上游密钥。
+
 ## 升级
 
 ```bash

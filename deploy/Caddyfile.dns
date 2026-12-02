@@ -1,0 +1,26 @@
+# 多节点版本：用腾讯云 DNSPod 的 DNS 验证申请证书。
+{
+	email {$ACME_EMAIL}
+	acme_dns tencentcloud {
+		secret_id {env.TENCENTCLOUD_SECRET_ID}
+		secret_key {env.TENCENTCLOUD_SECRET_KEY}
+	}
+}
+
+# 主站：控制台 + API（各节点共用这个域名，按地区解析）
+{$DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy new-api:3000 {
+		flush_interval -1
+	}
+}
+
+# 网页聊天（只在主节点）
+{$CHAT_DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy lobechat:3210 {
+		flush_interval -1
+	}
+}

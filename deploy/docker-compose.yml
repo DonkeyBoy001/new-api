@@ -3,13 +3,13 @@
 
 services:
   caddy:
-    image: caddy:2.8
+    image: caddy:2.11
     container_name: caddy
     restart: always
     ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
     environment:
       - DOMAIN=${DOMAIN}
       - CHAT_DOMAIN=${CHAT_DOMAIN}
@@ -37,6 +37,9 @@ services:
       - ./logs:/app/logs
     environment:
       - SQL_DSN=postgresql://newapi:${POSTGRES_PASSWORD}@postgres:5432/new-api
+      # 数据库连接数上限：PostgreSQL 最多 200 个连接，多节点时每个节点都要算进去
+      - SQL_MAX_OPEN_CONNS=${SQL_MAX_OPEN_CONNS:-60}
+      - SQL_MAX_IDLE_CONNS=${SQL_MAX_IDLE_CONNS:-20}
       - REDIS_CONN_STRING=redis://:${REDIS_PASSWORD}@redis:6379
       - SESSION_SECRET=${SESSION_SECRET}
       - CRYPTO_SECRET=${CRYPTO_SECRET}
@@ -88,6 +91,7 @@ services:
     image: postgres:15
     container_name: postgres
     restart: always
+    command: ["postgres", "-c", "max_connections=200"]
     environment:
       POSTGRES_USER: newapi
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
