@@ -48,7 +48,7 @@ step() { printf '\n==> %s\n' "$1"; }
 
 step "检查域名解析"
 for d in "$DOMAIN" "$CHAT_DOMAIN"; do
-  ips="$(getent ahostsv4 "$d" | awk '{print $1}' | sort -u | tr '\n' ' ')"
+  ips="$( (getent ahostsv4 "$d" || true) | awk '{print $1}' | sort -u | tr '\n' ' ')"
   echo "$d -> ${ips:-未解析}"
   if [ -z "$ips" ]; then
     echo "警告：$d 还没有解析到任何 IP，HTTPS 证书会申请失败。请先配置 DNS。" >&2
