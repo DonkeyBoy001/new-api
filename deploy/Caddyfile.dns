@@ -5,6 +5,11 @@
 		secret_id {env.TENCENTCLOUD_SECRET_ID}
 		secret_key {env.TENCENTCLOUD_SECRET_KEY}
 	}
+	# 信任大陆入口节点转发的用户真实 IP（EDGE_IPS 填入口节点公网 IP，多个用空格分隔）。
+	# 没有入口节点时保持默认值即可。
+	servers {
+		trusted_proxies static {$EDGE_IPS:127.0.0.1/32}
+	}
 }
 
 # 主站：控制台 + API（各节点共用这个域名，按地区解析）
@@ -12,6 +17,9 @@
 	encode zstd gzip
 
 	reverse_proxy new-api:3000 {
+		# 只把用户真实 IP 交给 new-api（限流、日志按它计算）；不可信来源伪造的头会被丢弃
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Real-IP {client_ip}
 		flush_interval -1
 	}
 }
@@ -21,6 +29,8 @@
 	encode zstd gzip
 
 	reverse_proxy lobechat:3210 {
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Real-IP {client_ip}
 		flush_interval -1
 	}
 }
