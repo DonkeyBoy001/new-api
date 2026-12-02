@@ -1,0 +1,4 @@
+[
+  {"name": "支付宝", "icon": "SiAlipay", "type": "alipay"},
+  {"name": "微信", "icon": "SiWechat", "type": "wxpay"}
+]

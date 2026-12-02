@@ -1,0 +1,5 @@
+[
+  {"网页聊天": "{{CHAT_URL}}/?settings={\"keyVaults\":{\"openai\":{\"apiKey\":\"{key}\",\"baseURL\":\"{address}/v1\"}}}"},
+  {"Cherry Studio": "cherrystudio://providers/api-keys?v=1&data={cherryConfig}"},
+  {"CC Switch": "ccswitch"}
+]
