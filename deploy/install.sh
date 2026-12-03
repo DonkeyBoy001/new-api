@@ -110,6 +110,9 @@ fi
 step "写入中文站点预设"
 ./apply-presets.sh
 
+step "设置每日备份和日志清理"
+./ops/install-cron.sh
+
 cat <<EOF
 
 部署完成！接下来：
@@ -118,6 +121,8 @@ cat <<EOF
   3. 渠道：添加 GPT / Gemini / Claude 的上游 Key，渠道分组勾选 default、vip、svip，然后点「测试」
   4. 系统设置 → 计费：填写易支付的接口地址、商户 ID 和密钥（也可以先在 .env 填好再运行 ./apply-presets.sh）
   5. 用 1 元实测充值，确认额度自动到账
+  6. 安全加固：先在自己电脑上 ssh-copy-id root@服务器IP，确认密钥能登录后运行 $DIR/deploy/ops/harden.sh
+  7. 异地备份：在 .env 填写 BACKUP_PASSPHRASE 和 BACKUP_S3_*，然后运行 $DIR/deploy/ops/backup.sh 测试一次
 
 配置文件：$DIR/deploy/.env （含密钥，请备份，不要泄露）
 EOF
