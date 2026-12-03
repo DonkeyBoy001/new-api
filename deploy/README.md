@@ -48,6 +48,8 @@ docker compose up -d
 3. **渠道**：添加 GPT、Gemini、Claude 的上游 Key。分组勾选 `default`、`vip`、`svip`，否则这些分组的用户调不到模型。添加后点「测试」。
 4. **系统设置 → 计费**：填写易支付的接口地址、商户 ID 和密钥（如果 `.env` 里已填，预设会自动写入）。
 5. 用 1 元实测充值，确认额度自动到账；然后在「兑换码」里预先生成一批备用。
+6. **安全加固**（见下文）：配好 SSH 密钥后运行 `ops/harden.sh`。
+7. **异地备份**（见下文）：填好对象存储后运行一次 `ops/backup.sh`，并演练一次恢复。
 
 ## 预设内容
 
@@ -78,16 +80,49 @@ docker compose pull
 docker compose up -d
 ```
 
-升级前请先备份数据库，并阅读 [上游发布说明](https://github.com/QuantumNous/new-api/releases)。建议在 `.env` 里把 `NEW_API_IMAGE` 和 `LOBECHAT_IMAGE` 固定到具体版本，确认没问题后再改版本号升级。
+升级前请先运行 `ops/backup.sh` 备份，并阅读 [上游发布说明](https://github.com/QuantumNous/new-api/releases)。建议在 `.env` 里把 `NEW_API_IMAGE` 和 `LOBECHAT_IMAGE` 固定到具体版本，确认没问题后再改版本号升级。
 
-## 备份
+## 备份与恢复
+
+一键部署已经设置好定时任务（`/etc/cron.d/new-api`，日志在 `/var/log/new-api-ops.log`）：
+
+| 时间 | 任务 |
+| --- | --- |
+| 每天 04:00 | `ops/backup.sh`：导出数据库和 `.env`，本机保留 `BACKUP_KEEP_DAYS` 天（默认 14） |
+| 每周日 05:00 | `ops/cleanup-logs.sh`：删除 `LOG_KEEP_DAYS` 天（默认 90）以前的调用日志，余额、订单不受影响 |
+
+手动部署的话执行一次 `ops/install-cron.sh` 即可。
+
+**异地备份**（强烈建议）：服务器整台丢失时，本机备份也一起没了。在 `.env` 里填写：
+
+- `BACKUP_PASSPHRASE`：加密口令。备份里有用户数据和解密密钥，只有加密后才会上传。**口令丢了就无法恢复**，请另外保存。
+- `BACKUP_S3_*`：对象存储的服务商、地址、密钥和存储桶。腾讯云 COS 填 `TencentCOS` 和 `https://cos.ap-hongkong.myqcloud.com` 这样的地址；Cloudflare R2 填 `Cloudflare`。建议给备份单独建一个只能写这个存储桶的子账号密钥。
+
+填好后运行 `ops/backup.sh`，看到「异地备份完成」即可。
+
+**恢复**（会覆盖当前数据库）：
 
 ```bash
-# 导出数据库（可放进 crontab 每天执行）
-docker exec postgres pg_dump -U newapi new-api | gzip > backup-$(date +%F).sql.gz
+cd /opt/new-api/deploy
+ops/restore.sh backups/new-api-20261203-040000.tar.gz.enc
 ```
 
-`.env` 里的 `SESSION_SECRET` 和 `CRYPTO_SECRET` 也要一起备份，丢失后已加密的数据无法解密。
+换新服务器恢复时：先解密备份，把里面的 `env` 作为新服务器的 `.env`（改一下域名等），`docker compose up -d postgres` 后再运行 `ops/restore.sh`，最后 `docker compose up -d`。建议上线前在本机演练一次。
+
+`.env` 里的 `SESSION_SECRET` 和 `CRYPTO_SECRET` 已经包含在备份里，丢失后已加密的数据无法解密。
+
+## 安全加固
+
+`ops/harden.sh` 做四件事：SSH 只允许密钥登录、fail2ban 自动封禁暴力破解的 IP、自动安装系统安全更新、ufw 防火墙只放行 SSH、80、443（检测到 WireGuard 时再放行 51820/udp）。
+
+```bash
+# 1. 在自己的电脑上把公钥传到服务器，并用新窗口确认能免密登录
+ssh-copy-id root@服务器IP
+# 2. 在服务器上运行
+/opt/new-api/deploy/ops/harden.sh
+```
+
+没有找到 SSH 公钥时脚本不会关闭密码登录，避免把自己锁在外面。运行后先别关闭当前窗口，开新窗口确认能登录。云服务器控制台的安全组也只放行同样的端口。
 
 ## 使用自己 fork 构建的镜像
 
