@@ -1,0 +1,35 @@
+# 多节点部署时主节点（香港）的附加配置，和 docker-compose.yml 一起使用。
+# 在 .env 里设置 COMPOSE_FILE=docker-compose.yml:docker-compose.master.yml 后，
+# 所有 docker compose 命令都会自动带上本文件。
+#
+# 作用：
+#   1. Caddy 改用 DNS 验证申请证书（多个节点共用一个域名时 HTTP 验证会失败）
+#   2. PostgreSQL 只在 WireGuard 内网地址上开放，供从节点连接
+#   3. 明确声明本节点为主节点（负责数据库迁移和定时任务）
+#   4. 本机的 LobeChat 访问主站域名时直接走本机 Caddy，不绕到其他地区的节点
+#   5. 信任大陆入口节点（EDGE_IPS）转发来的用户真实 IP
+
+services:
+  caddy:
+    image: newapi-caddy-dns
+    build: ./caddy
+    environment:
+      - TENCENTCLOUD_SECRET_ID=${TENCENTCLOUD_SECRET_ID}
+      - TENCENTCLOUD_SECRET_KEY=${TENCENTCLOUD_SECRET_KEY}
+      - EDGE_IPS=${EDGE_IPS:-127.0.0.1/32}
+    volumes:
+      - ./Caddyfile.dns:/etc/caddy/Caddyfile:ro
+    networks:
+      new-api-network:
+        aliases:
+          - ${DOMAIN}
+
+  new-api:
+    environment:
+      - NODE_TYPE=master
+      - NODE_NAME=${NODE_NAME:-hk-master}
+
+  postgres:
+    ports:
+      # 只绑定在 WireGuard 内网 IP 上，公网访问不到
+      - "${PRIVATE_IP:?请在 .env 里设置 PRIVATE_IP（本机 WireGuard 内网 IP）}:5432:5432"

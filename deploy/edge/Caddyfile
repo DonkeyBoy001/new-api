@@ -1,0 +1,28 @@
+# 大陆入口节点：只负责就近接入和 HTTPS，所有请求原样转发到香港主节点处理。
+# 本机不运行 new-api，不保存数据库、用户数据和上游 Key。
+{
+	email {$ACME_EMAIL}
+	acme_dns tencentcloud {
+		secret_id {env.TENCENTCLOUD_SECRET_ID}
+		secret_key {env.TENCENTCLOUD_SECRET_KEY}
+	}
+}
+
+# 主站域名，以及（可选的）聊天域名
+{$DOMAIN} {$CHAT_DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy {$ORIGIN_ADDR} {
+		# 带着用户访问的域名回源，香港 Caddy 按域名分发并校验证书
+		header_up Host {host}
+		flush_interval -1
+
+		transport http {
+			tls
+			tls_server_name {host}
+			dial_timeout 5s
+			keepalive 120s
+			keepalive_idle_conns 100
+		}
+	}
+}

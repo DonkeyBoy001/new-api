@@ -72,6 +72,93 @@ docker compose up -d
 
 **重新应用预设**：默认只写入后台还没有的配置，不会覆盖你在后台改过的内容。想用预设整体覆盖，执行 `./apply-presets.sh --force`。
 
+## 多节点部署（香港主节点 + 美国从节点）
+
+国内用户访问香港节点，海外用户访问美国节点，两边共用一个域名、一个数据库，用户的账号、余额和 Key 在任何节点都能用。
+
+```
+国内用户 ──(DNSPod 境内线路)──> 香港主节点：Caddy + new-api(master) + LobeChat + PostgreSQL + Redis
+海外用户 ──(DNSPod 境外线路)──> 美国从节点：Caddy + new-api(slave) + 本地 Redis
+                                     └──── WireGuard 加密内网 ────> 香港 PostgreSQL
+```
+
+- **主节点**负责数据库迁移和定时任务；**从节点**只处理请求，配置和渠道变更约 3 秒内同步过来。
+- 从节点用本地 Redis 和内存缓存，只有必要的读写才跨地区访问香港数据库。
+- 数据库只在 WireGuard 内网地址上开放，公网访问不到。
+- 证书改用 DNS 验证（多个节点共用一个域名时，HTTP 验证请求可能落到另一个节点上而失败），需要腾讯云 API 密钥。
+- 网页聊天（LobeChat）只部署在主节点，聊天域名只解析到香港。
+
+**限制**：数据库只在香港，香港整机故障时美国节点也无法服务。需要跨地区容灾时，再给美国加一个数据库只读副本。
+
+### 步骤
+
+1. **DNS 托管到腾讯云 DNSPod**（免费版就支持按「境内 / 境外」分线路解析），并在腾讯云「访问管理」里创建只有 DNSPod 权限的 API 密钥。
+2. **香港主节点**：按上面的一键部署装好后，建立内网并切换为多节点模式：
+   ```bash
+   cd /opt/new-api/deploy
+   ./wg-setup.sh init 10.66.0.1          # 记下打印出的公钥
+   # 在 .env 末尾取消注释并填写「多节点部署」那几行：COMPOSE_FILE、NODE_NAME、PRIVATE_IP=10.66.0.1、TENCENTCLOUD_*
+   docker compose up -d --build
+   ```
+3. **美国从节点**：新服务器上执行
+   ```bash
+   git clone --depth 1 https://github.com/DonkeyBoy001/new-api.git /opt/new-api
+   /opt/new-api/deploy/wg-setup.sh init 10.66.0.2                       # 记下公钥
+   /opt/new-api/deploy/wg-setup.sh add-peer <香港公钥> 10.66.0.1 <香港公网IP>
+   ```
+   回到香港：`./wg-setup.sh add-peer <美国公钥> 10.66.0.2`，然后在美国 `ping 10.66.0.1` 能通即可。
+4. **生成并传送从节点配置**（在香港）：
+   ```bash
+   ./make-node-env.sh us-node > /root/us-node.env
+   scp /root/us-node.env root@<美国IP>:/root/
+   ```
+   文件里有数据库密码和会话密钥，只用 scp 传，不要通过聊天工具发送。
+5. **启动从节点**（在美国）：`bash /opt/new-api/deploy/install-node.sh --env-file /root/us-node.env`
+6. **DNSPod 解析**：主站域名添加两条 A 记录：线路「境内」指向香港 IP，线路「境外」指向美国 IP；「默认」线路指向香港。聊天域名只指向香港。
+
+**升级时**先升级主节点（它负责数据库迁移），再升级从节点，并保持两边 `NEW_API_IMAGE` 版本一致。
+
+### 大陆入口节点（可选，需 ICP 备案）
+
+> 默认部署不使用大陆入口：国内用户直连香港（CN2 GIA / CMI），无需备案。下面的内容留给以后完成备案、确实需要时再用。
+
+大陆入口节点只做「就近接入」：国内用户连到大陆服务器，请求经 HTTPS 原样转发到香港主节点处理。入口节点只跑一个 Caddy，不运行 new-api，不保存数据库、用户数据和上游 Key。
+
+```
+国内用户 ──(DNSPod 境内)──> 大陆入口：Caddy ──(HTTPS 回源)──> 香港主节点
+海外用户 ──(DNSPod 境外)──> 美国从节点
+```
+
+**前提（必须先完成，否则无法上线）**
+
+- **ICP 备案**：主站域名（如果聊天也走入口，聊天域名也要）在入口服务器所在的云厂商完成备案，一般需要 1 到 3 周。未备案的域名访问大陆服务器的 80/443 会被云厂商直接拦截。
+- **经营许可**：网站收费属于经营性服务，通常还需要以公司主体办理 ICP 经营许可证（增值电信业务），个人备案不覆盖。
+- **生成式 AI 服务备案**：面向大陆公众提供生成式 AI 服务，需要按《生成式人工智能服务管理暂行办法》完成备案或登记。
+- **风险**：OpenAI、Anthropic、Google 不向中国大陆提供服务；云厂商发现服务器转发境外 AI 流量，可能要求整改或关停。入口节点出问题时，把 DNSPod「境内」线路改回香港 IP 即可恢复。
+
+**线路**：入口到香港走普通 HTTPS 公网回源，速度取决于大陆服务器的国际出口，建议选腾讯云或阿里云的广州、深圳机房。需要更稳定时，用云厂商合规的跨境专线产品（如腾讯云云联网跨境），不要自建 WireGuard 等隧道跨境。
+
+**步骤**
+
+1. 在腾讯云购买大陆服务器，并完成上面的备案。
+2. **在香港**生成入口配置，并把部署文件和配置一起传过去（大陆访问 GitHub 不稳定，所以直接从香港传）：
+   ```bash
+   cd /opt/new-api/deploy
+   ./make-edge-env.sh <香港公网IP> > /root/cn-edge.env
+   ssh root@<大陆IP> mkdir -p /opt/new-api/deploy
+   # 只传入口节点需要的文件，不要把整个 deploy 目录（含香港的 .env 密钥）传过去
+   scp -r edge caddy install-edge.sh root@<大陆IP>:/opt/new-api/deploy/
+   scp /root/cn-edge.env root@<大陆IP>:/root/
+   ```
+   配置文件里只有域名和腾讯云 DNS 密钥，不含数据库密码和会话密钥。如果聊天域名没有备案，把文件里的 `CHAT_DOMAIN=` 那行删掉。
+3. **在大陆**启动入口节点（脚本会用国内源安装 Docker、用 goproxy.cn 构建 Caddy）：
+   ```bash
+   bash /opt/new-api/deploy/install-edge.sh --env-file /root/cn-edge.env \
+     --registry-mirror https://mirror.ccs.tencentyun.com
+   ```
+4. **在香港** `.env` 里加上 `EDGE_IPS=<大陆IP>`，再执行 `docker compose up -d`。这样香港才会信任入口转发来的用户真实 IP，否则所有国内用户在限流和日志里都会显示成同一个入口 IP。
+5. **DNSPod**：把主站域名「境内」线路的 A 记录改为大陆 IP；聊天域名也走入口的话同样修改。「境外」和「默认」保持不变。
+
 ## 升级
 
 ```bash
