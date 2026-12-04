@@ -159,15 +159,94 @@ docker compose up -d
 4. **在香港** `.env` 里加上 `EDGE_IPS=<大陆IP>`，再执行 `docker compose up -d`。这样香港才会信任入口转发来的用户真实 IP，否则所有国内用户在限流和日志里都会显示成同一个入口 IP。
 5. **DNSPod**：把主站域名「境内」线路的 A 记录改为大陆 IP；聊天域名也走入口的话同样修改。「境外」和「默认」保持不变。
 
+## 高并发与故障切换
+
+整体思路：**应用层可以随时加机器、坏了随时换；数据都在一个 PostgreSQL 里。**
+
+```
+                ┌──────── 境内 ────────┐          ┌──────── 境外 ────────┐
+DNSPod 分线路 →  香港主节点   香港节点 2 …           美国节点 1   美国节点 2 …
+                 Caddy 负载均衡                     Caddy 负载均衡
+                 ├ new-api 主实例（1 个）            └ new-api 实例 × APP_REPLICAS
+                 └ new-api 工作实例 × APP_WORKERS
+                 PostgreSQL + Redis  ←──── WireGuard 内网 ────┘
+                 节点监控 dns-watch（故障节点自动摘除解析 + 告警）
+```
+
+### 单台机器内：多实例 + 不停服升级
+
+- 每台机器跑多个 new-api 实例，Caddy 按连接数分配请求；某个实例重启、升级或崩溃时，新请求在 10 秒内自动换到其他实例。
+- 主节点：1 个主实例（负责数据库迁移和定时任务）+ `APP_WORKERS` 个工作实例（默认 1）。从节点：`APP_REPLICAS` 个实例（默认 2）。
+- **升级或改了 new-api 相关配置时，用 `ops/rolling-update.sh`（从节点加 `--node`），不要直接 `docker compose up -d`**：脚本先启动新实例、确认健康后再让旧实例退出，正在进行的流式对话有 120 秒收尾。本地压测（100 并发流式）中升级，失败数为 0。
+- 实例进程崩溃时，只有它手上正在进行的请求会失败，新请求立刻转到其他实例，Docker 会自动把它拉起来。
+- new-api 自带过载保护：机器 CPU 或内存超过 90% 时直接返回 503，避免整机卡死。看到这个错误就该加机器了。
+
+### 加机器、换机器：一条命令
+
+在主节点执行（新服务器先 `ssh-copy-id root@新IP`）：
+
+```bash
+cd /opt/new-api/deploy
+./add-node.sh --name us-node-2 --ip <新服务器IP> --line 境外     # 加一台美国节点
+./add-node.sh --name hk-node-2 --ip <新服务器IP> --line 境内     # 香港再加一台，分担国内流量
+```
+
+脚本自动完成：WireGuard 内网（自动分配内网 IP，热加载不影响其他节点）→ 生成配置 → 远程安装启动 → 检查 HTTPS → DNSPod 添加解析。新服务器从开机到接入一般 5 到 10 分钟。
+
+**某个节点坏了**：先用 `add-node.sh` 补一台新的，再删除坏节点的解析：
+`docker compose --profile watch run --rm dns-watch remove <坏节点IP>`
+
+### 节点故障自动摘除和告警
+
+在主节点 `.env` 里加上 `COMPOSE_PROFILES=watch`（再填 `ALERT_WEBHOOK`，支持企业微信、飞书、钉钉群机器人），然后 `docker compose up -d dns-watch`。它每 20 秒按域名检查每个节点的 `/api/status`：
+
+- 连续 3 次失败：暂停这个节点在 DNSPod 的解析并告警，用户会逐步切到同线路的其他节点；恢复后自动重新启用。
+- 同一线路只剩这一个节点时不会暂停（否则这条线路的用户就完全打不开了），只告警，需要人工处理。
+- 所有节点同时失败时，多半是监控本身的网络问题，只告警不改解析。
+- 你在 DNSPod 手动暂停的记录，它不会去启用。
+
+**切换速度取决于 DNS 的 TTL**：DNSPod 免费版 TTL 最低 600 秒，用户最长要 10 分钟才会切走；专业版可以设到 60 秒以内。真正要求秒级切换时，同一线路至少放两个节点。
+
+### 数据库：连接数和单点
+
+- 每个 new-api 实例最多占用 `SQL_MAX_OPEN_CONNS` 个数据库连接（主实例默认 60，工作实例 `WORKER_SQL_MAX_OPEN_CONNS` 默认 40，从节点每个实例默认 30）。**所有节点所有实例加起来要小于 `POSTGRES_MAX_CONNECTIONS`（默认 300）**。例如：主实例 60 + 工作实例 1×40 + 两台从节点各 2×30 = 220，没问题。
+- PostgreSQL 参数按 4G 内存设置（`POSTGRES_SHARED_BUFFERS=512MB`）。主节点换成 8G、16G 时，把它调到内存的 1/4，`POSTGRES_EFFECTIVE_CACHE_SIZE` 调到 1/2 到 3/4。
+- **数据库仍是单点**：香港主节点整机故障时，所有节点都无法服务（应用节点再多也没用）。上千活跃用户或者不能接受这个风险时，换成腾讯云 PostgreSQL 的双节点高可用版（香港地域，自动主备切换），把 `.env` 的数据库地址指向它即可，其余不变。
+
+### 压测
+
+上线前用 `loadtest/` 压一次，确认机器能扛住目标并发：
+
+```bash
+# 1. 在任意一台机器上启动模拟上游（不消耗真实 AI 额度）
+python3 loadtest/mock-upstream.py 9999
+# 2. 后台添加 OpenAI 渠道：Base URL http://<那台机器IP>:9999，模型 gpt-4o-mini；新建一个压测用令牌
+# 3. 在另一台机器上压测（RESOLVE 可以指定压某个节点）
+docker run --rm -i -e BASE_URL=https://api.example.com -e API_KEY=sk-压测令牌 -e VUS=300 -e DURATION=2m \
+  grafana/k6:1.3.0 run - < loadtest/chat.js
+```
+
+压测结束后删除模拟渠道和压测令牌。参考数据（4 核 16G 的测试机，压测工具和模拟上游也在同一台机器上，所以实际服务器会更好）：
+
+| 并发流式请求 | 失败率 | 首字节 p95 |
+| --- | --- | --- |
+| 100 | 0% | 99 ms |
+| 300 | 0% | 244 ms |
+| 500 | CPU 超过 90%，过载保护开始返回 503 | - |
+
+真实 AI 请求的耗时主要在上游（几秒到几十秒），网关本身的开销是几十毫秒；同时在线的长对话越多，越需要按上表加机器。
+
 ## 升级
 
 ```bash
 cd /opt/new-api/deploy
-docker compose pull
-docker compose up -d
+ops/backup.sh
+ops/rolling-update.sh          # 从节点：ops/rolling-update.sh --node
 ```
 
-升级前请先运行 `ops/backup.sh` 备份，并阅读 [上游发布说明](https://github.com/QuantumNous/new-api/releases)。建议在 `.env` 里把 `NEW_API_IMAGE` 和 `LOBECHAT_IMAGE` 固定到具体版本，确认没问题后再改版本号升级。
+Caddy、PostgreSQL、Redis、LobeChat 的升级会有几秒中断，放在凌晨用 `docker compose pull && docker compose up -d` 进行。多节点时先升级主节点（它负责数据库迁移），再升级从节点，并保持各节点 `NEW_API_IMAGE` 一致。
+
+升级前请阅读 [上游发布说明](https://github.com/QuantumNous/new-api/releases)。建议在 `.env` 里把 `NEW_API_IMAGE` 和 `LOBECHAT_IMAGE` 固定到具体版本，确认没问题后再改版本号升级。
 
 ## 备份与恢复
 

@@ -69,12 +69,13 @@ docker compose pull -q new-api redis
 docker compose up -d
 
 step "等待 new-api 就绪"
+want="$(docker compose ps -q new-api | wc -l)"
 for _ in $(seq 1 60); do
-  status="$(docker inspect -f '{{.State.Health.Status}}' new-api 2>/dev/null || true)"
-  [ "$status" = "healthy" ] && break
+  healthy="$(docker compose ps new-api --format '{{.Health}}' | grep -c '^healthy$' || true)"
+  [ "$healthy" -ge "$want" ] && [ "$want" -gt 0 ] && break
   sleep 5
 done
-if [ "${status:-}" != "healthy" ]; then
+if [ "${healthy:-0}" -lt "$want" ] || [ "$want" -eq 0 ]; then
   echo "new-api 5 分钟内没有就绪，请查看日志：docker compose -f $DIR/deploy/node/docker-compose.yml logs new-api" >&2
   exit 1
 fi
