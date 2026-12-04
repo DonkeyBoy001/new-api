@@ -26,24 +26,25 @@ services:
     networks:
       - node-network
 
+  # 本节点的 new-api 实例都是从实例，数量由 APP_REPLICAS 控制（建议至少 2 个，
+  # 一个实例故障或升级时其他实例继续服务）
   new-api:
     image: ${NEW_API_IMAGE:-calciumion/new-api:latest}
-    container_name: new-api
     restart: always
-    command: --log-dir /app/logs
     expose:
       - "3000"
-    volumes:
-      - ./data:/data
-      - ./logs:/app/logs
+    deploy:
+      replicas: ${APP_REPLICAS:-2}
+    stop_grace_period: 130s
     environment:
       - NODE_TYPE=slave
       - NODE_NAME=${NODE_NAME:-us-node}
       - SQL_DSN=postgresql://newapi:${POSTGRES_PASSWORD}@${MASTER_PRIVATE_IP:?请在 .env 里设置 MASTER_PRIVATE_IP}:5432/new-api
-      - SQL_MAX_OPEN_CONNS=${SQL_MAX_OPEN_CONNS:-40}
+      - SQL_MAX_OPEN_CONNS=${SQL_MAX_OPEN_CONNS:-30}
       - SQL_MAX_IDLE_CONNS=${SQL_MAX_IDLE_CONNS:-10}
       # 本地 Redis：低延迟。会话撤销等变更最迟 SYNC_FREQUENCY 秒后同步到本节点
       - REDIS_CONN_STRING=redis://:${REDIS_PASSWORD}@redis:6379
+      - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-50}
       - SYNC_FREQUENCY=${SYNC_FREQUENCY:-30}
       # 渠道、配置等缓存在内存里，减少跨地区查询数据库
       - MEMORY_CACHE_ENABLED=true
@@ -58,15 +59,19 @@ services:
       - DEFAULT_LANGUAGE=zh-CN
       - ERROR_LOG_ENABLED=true
       - STREAMING_TIMEOUT=${STREAMING_TIMEOUT:-300}
+      - SHUTDOWN_TIMEOUT_SECONDS=120
     depends_on:
       - redis
     networks:
-      - node-network
+      node-network:
+        aliases:
+          - new-api-app
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -o '\"success\":\\s*true' || exit 1"]
-      interval: 30s
+      interval: 15s
       timeout: 10s
       retries: 3
+      start_period: 30s
 
   redis:
     image: redis:7

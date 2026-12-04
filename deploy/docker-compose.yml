@@ -1,6 +1,34 @@
 # 生产部署：Caddy（自动 HTTPS）+ new-api + LobeChat 网页聊天 + PostgreSQL + Redis
 # 使用方法见 deploy/README.md。所有密码和密钥都从同目录的 .env 读取。
 
+# new-api 各实例共用的环境变量
+x-new-api-env: &new-api-env
+  SQL_DSN: postgresql://newapi:${POSTGRES_PASSWORD}@postgres:5432/new-api
+  SQL_MAX_IDLE_CONNS: ${SQL_MAX_IDLE_CONNS:-20}
+  REDIS_CONN_STRING: redis://:${REDIS_PASSWORD}@redis:6379
+  REDIS_POOL_SIZE: ${REDIS_POOL_SIZE:-50}
+  SESSION_SECRET: ${SESSION_SECRET}
+  CRYPTO_SECRET: ${CRYPTO_SECRET}
+  SESSION_COOKIE_SECURE: "true"
+  SESSION_COOKIE_TRUSTED_URL: https://${DOMAIN}
+  # 只信任 Compose 内网里的 Caddy 转发的真实 IP
+  TRUSTED_PROXIES: 172.28.0.0/16
+  TZ: ${TZ:-Asia/Shanghai}
+  DEFAULT_LANGUAGE: zh-CN
+  ERROR_LOG_ENABLED: "true"
+  BATCH_UPDATE_ENABLED: "true"
+  # 渠道和配置缓存在内存里，减少数据库查询
+  MEMORY_CACHE_ENABLED: "true"
+  STREAMING_TIMEOUT: ${STREAMING_TIMEOUT:-300}
+  SHUTDOWN_TIMEOUT_SECONDS: "120"
+
+x-new-api-healthcheck: &new-api-healthcheck
+  test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -o '\"success\":\\s*true' || exit 1"]
+  interval: 15s
+  timeout: 10s
+  retries: 3
+  start_period: 30s
+
 services:
   caddy:
     image: caddy:2.11
@@ -24,6 +52,7 @@ services:
     networks:
       - new-api-network
 
+  # 主实例：负责数据库迁移和定时任务，只能有一个
   new-api:
     image: ${NEW_API_IMAGE:-calciumion/new-api:latest}
     container_name: new-api
@@ -36,35 +65,45 @@ services:
       - ./data:/data
       - ./logs:/app/logs
     environment:
-      - SQL_DSN=postgresql://newapi:${POSTGRES_PASSWORD}@postgres:5432/new-api
-      # 数据库连接数上限：PostgreSQL 最多 200 个连接，多节点时每个节点都要算进去
-      - SQL_MAX_OPEN_CONNS=${SQL_MAX_OPEN_CONNS:-60}
-      - SQL_MAX_IDLE_CONNS=${SQL_MAX_IDLE_CONNS:-20}
-      - REDIS_CONN_STRING=redis://:${REDIS_PASSWORD}@redis:6379
-      - SESSION_SECRET=${SESSION_SECRET}
-      - CRYPTO_SECRET=${CRYPTO_SECRET}
-      - SESSION_COOKIE_SECURE=true
-      - SESSION_COOKIE_TRUSTED_URL=https://${DOMAIN}
-      # 只信任 Compose 内网里的 Caddy 转发的真实 IP
-      - TRUSTED_PROXIES=172.28.0.0/16
-      - TZ=${TZ:-Asia/Shanghai}
-      - DEFAULT_LANGUAGE=zh-CN
-      - ERROR_LOG_ENABLED=true
-      - BATCH_UPDATE_ENABLED=true
-      - NODE_NAME=new-api-node-1
-      - STREAMING_TIMEOUT=${STREAMING_TIMEOUT:-300}
+      <<: *new-api-env
+      NODE_NAME: ${NODE_NAME:-new-api-node-1}
+      SQL_MAX_OPEN_CONNS: ${SQL_MAX_OPEN_CONNS:-60}
+    # 升级或重启时给正在进行的流式对话最多 120 秒收尾
+    stop_grace_period: 130s
     depends_on:
       redis:
         condition: service_started
       postgres:
         condition: service_healthy
     networks:
-      - new-api-network
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -o '\"success\":\\s*true' || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
+      new-api-network:
+        aliases:
+          - new-api-app
+    healthcheck: *new-api-healthcheck
+
+  # 工作实例：只处理请求，可以开多个分担负载。主实例重启或升级时由它们继续服务。
+  # 数量由 .env 的 APP_WORKERS 控制（0 表示不用）
+  new-api-worker:
+    image: ${NEW_API_IMAGE:-calciumion/new-api:latest}
+    restart: always
+    expose:
+      - "3000"
+    environment:
+      <<: *new-api-env
+      NODE_TYPE: slave
+      NODE_NAME: ${NODE_NAME:-new-api-node-1}-worker
+      SQL_MAX_OPEN_CONNS: ${WORKER_SQL_MAX_OPEN_CONNS:-40}
+    deploy:
+      replicas: ${APP_WORKERS:-1}
+    stop_grace_period: 130s
+    depends_on:
+      new-api:
+        condition: service_healthy
+    networks:
+      new-api-network:
+        aliases:
+          - new-api-app
+    healthcheck: *new-api-healthcheck
 
   # 普通用户的网页聊天。用户从控制台「聊天」进入时会自动带上自己的 Key，
   # 请求经 new-api 计费，本服务自身不保存任何上游密钥。
@@ -91,7 +130,24 @@ services:
     image: postgres:15
     container_name: postgres
     restart: always
-    command: ["postgres", "-c", "max_connections=200"]
+    # 连接数上限 = 所有节点所有实例的 SQL_MAX_OPEN_CONNS 之和再留些余量，见 README「高并发」
+    command:
+      - postgres
+      - -c
+      - max_connections=${POSTGRES_MAX_CONNECTIONS:-300}
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-512MB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-1536MB}
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - wal_compression=on
+      - -c
+      - checkpoint_completion_target=0.9
+    shm_size: 256mb
     environment:
       POSTGRES_USER: newapi
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}

@@ -78,7 +78,12 @@ UNIT
         echo "PersistentKeepalive = 25"
       fi
     } >> "$CONF"
-    systemctl restart wg-quick@wg0
+    # 接口已在运行时热加载，不中断其他节点已有的数据库连接
+    if ip link show wg0 >/dev/null 2>&1; then
+      wg syncconf wg0 <(wg-quick strip wg0)
+    else
+      systemctl restart wg-quick@wg0
+    fi
     echo "已添加 ${peer_ip}，当前连接："
     wg show wg0
     ;;

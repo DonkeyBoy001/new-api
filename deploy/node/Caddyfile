@@ -10,7 +10,20 @@
 {$DOMAIN} {
 	encode zstd gzip
 
-	reverse_proxy new-api:3000 {
+	reverse_proxy {
+		# 本机所有 new-api 实例（主实例 + 工作实例），由 Docker 内网 DNS 动态发现
+		dynamic a {
+			name new-api-app
+			port 3000
+			refresh 2s
+		}
+		# 新请求优先交给当前连接最少的实例
+		lb_policy least_conn
+		# 某个实例连不上（重启、升级中）时，在 10 秒内自动换其他实例重试
+		lb_try_duration 10s
+		lb_try_interval 250ms
+		fail_duration 30s
+		# 流式输出（SSE）立即下发，不缓冲
 		flush_interval -1
 	}
 }
