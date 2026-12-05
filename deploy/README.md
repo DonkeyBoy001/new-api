@@ -47,9 +47,11 @@ docker compose up -d
 2. **系统设置 → 计费：阅读并确认合规条款。** 这一步必须由你本人在后台确认，确认前充值、兑换码和邀请奖励都不可用。
 3. **渠道**：添加 GPT、Gemini、Claude 的上游 Key。分组勾选 `default`、`vip`、`svip`，否则这些分组的用户调不到模型。添加后点「测试」。
 4. **系统设置 → 计费**：填写易支付的接口地址、商户 ID 和密钥（如果 `.env` 里已填，预设会自动写入）。
-5. 用 1 元实测充值，确认额度自动到账；然后在「兑换码」里预先生成一批备用。
+5. 用最小档位实测充值，确认额度自动到账；然后在「兑换码」里预先生成一批备用。
 6. **安全加固**（见下文）：配好 SSH 密钥后运行 `ops/harden.sh`。
 7. **异地备份**（见下文）：填好对象存储后运行一次 `ops/backup.sh`，并演练一次恢复。
+8. **上游账号设消费上限**：在 OpenAI、Google Cloud、Anthropic 控制台给每个 Key 或项目设好月度预算，防止被盗刷时损失过大。
+9. **充值巡检**：`ops/topup-audit.sh` 每天 9 点自动检查异常充值和额度（见 [PRICING.md](PRICING.md)），填了 `ALERT_WEBHOOK` 会推送到群里。
 
 ## 预设内容
 
@@ -58,17 +60,19 @@ docker compose up -d
 | 内容 | 来源 |
 | --- | --- |
 | 站点名称、服务器地址 | `.env` 的 `SITE_NAME`、`DOMAIN` |
-| 首页、关于页、公告 | `presets/home.md`、`about.md`、`notice.md` |
-| 用户协议、隐私政策（模板，上线前请修改） | `presets/user-agreement.md`、`privacy-policy.md` |
+| 首页、使用教程和常见问题（关于页）、公告 | `presets/home.md`、`about.md`、`notice.md` |
+| 用户协议（含退款规则）、隐私政策（模板，上线前请修改） | `presets/user-agreement.md`、`privacy-policy.md` |
 | 控制台「聊天」菜单：网页聊天（自动填入用户的 Key）、Cherry Studio、CC Switch | `presets/chats.json` |
-| 人民币显示、充值价格、最低充值、只保留支付宝和微信 | `.env` 的 `TOPUP_PRICE`、`MIN_TOPUP`，`presets/pay-methods.json` |
+| 人民币显示、充值价格、充值档位和大额折扣、只保留支付宝和微信 | `.env` 的 `TOPUP_*`、`MIN_TOPUP`，`presets/pay-methods.json` |
+| GPT-6、Claude 5、Gemini 4 等新模型的官方价格（含长上下文和缓存价） | `presets/model-prices.json` |
+| 加价倍数（分组倍率）：default 1.2、vip 1.1、svip 1.05；用户只能自选 default | `.env` 的 `GROUP_RATIO_*` |
 | 新用户赠送、邀请奖励、每日签到 | `.env` 的 `*_QUOTA_USD`、`CHECKIN_*` |
-| 注册邮箱验证（只有填了 SMTP 才开启） | `.env` 的 `SMTP_*` |
-| 分组倍率：default 1、vip 0.9、svip 0.8；用户只能自选 default | 脚本内置 |
+| 按用户限流、请求预扣、违规内容拦截、每人最多 100 个 Key | `.env` 的 `RATE_LIMIT_GROUPS`，`presets/content-filter.txt` |
+| 注册邮箱验证 + 只允许常见邮箱、禁止别名（只有填了 SMTP 才开启） | `.env` 的 `SMTP_*`、`EMAIL_DOMAIN_WHITELIST` |
 | 失败重试 2 次，渠道自动禁用和恢复 | 脚本内置 |
 | 顶部导航隐藏「文档」 | 脚本内置 |
 
-模型价格使用 new-api 内置的官方价格，没有改动。
+定价思路、成本和利润估算、各模型价格来源、风控措施和异常充值处理流程见 [PRICING.md](PRICING.md)。`model-prices.json` 里没有的模型使用 new-api 内置价格。
 
 **重新应用预设**：默认只写入后台还没有的配置，不会覆盖你在后台改过的内容。想用预设整体覆盖，执行 `./apply-presets.sh --force`。
 
@@ -256,6 +260,7 @@ Caddy、PostgreSQL、Redis、LobeChat 的升级会有几秒中断，放在凌晨
 | --- | --- |
 | 每天 04:00 | `ops/backup.sh`：导出数据库和 `.env`，本机保留 `BACKUP_KEEP_DAYS` 天（默认 14） |
 | 每周日 05:00 | `ops/cleanup-logs.sh`：删除 `LOG_KEEP_DAYS` 天（默认 90）以前的调用日志，余额、订单不受影响 |
+| 每天 09:00 | `ops/topup-audit.sh`：检查最近 24 小时的异常充值和额度，有异常推送到 `ALERT_WEBHOOK` |
 
 手动部署的话执行一次 `ops/install-cron.sh` 即可。
 
